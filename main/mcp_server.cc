@@ -45,14 +45,15 @@ void McpServer::AddCommonTools() {
 
     AddTool("self.get_device_status",
             "Provides the real-time information of the device, including the current status of the "
-            "audio speaker, screen, battery, network, and why the device last restarted.\n"
+            "audio speaker, screen, battery, network, music playback (song/artist/playlist), and why the device last restarted.\n"
             "Use this tool for: \n"
             "1. Answering questions about current condition (e.g. what is the current volume of "
             "the audio speaker?)\n"
             "2. Answering why the device rebooted or restarted - whether it was powered on, "
             "reset by its button, or crashed. This is about the device, not about the "
             "conversation.\n"
-            "3. As the first step to control the device (e.g. turn up / down the volume of the "
+            "3. Answering what music is currently playing (song name, artist, playlist progress).\n"
+            "4. As the first step to control the device (e.g. turn up / down the volume of the "
             "audio speaker, etc.)",
             PropertyList(), [&board](const PropertyList& properties) -> ReturnValue {
                 return board.GetDeviceStatusJson();
@@ -134,12 +135,12 @@ void McpServer::AddCommonTools() {
     auto music = board.GetMusic();
     if (music) {
         AddTool("self.music.play_song",
-                "播放指定的歌曲。当用户要求播放音乐时使用此工具，会自动获取歌曲详情并开始流式播放。\n"
+                "播放指定单曲。当用户明确要求播放某一首歌时使用；会停止当前连续播放歌单。\n"
                 "参数:\n"
                 "  `song_name`: 要播放的歌曲名称（必需）。\n"
                 "  `artist_name`: 要播放的歌曲艺术家名称（可选，默认为空字符串）。\n"
                 "返回:\n"
-                "  播放状态信息，不需确认，立刻播放歌曲。",
+                "  播放状态信息，不需要确认，立刻播放歌曲。",
                 PropertyList({Property("song_name", kPropertyTypeString),
                               Property("artist_name", kPropertyTypeString, std::string(""))}),
                 [music](const PropertyList& properties) -> ReturnValue {
@@ -151,6 +152,61 @@ void McpServer::AddCommonTools() {
                     }
                     ESP_LOGI(TAG, "Music details result: %s", music->GetDownloadResult().c_str());
                     return std::string("{\"success\": true, \"message\": \"音乐开始播放\"}");
+                });
+
+        AddTool("self.music.play_playlist",
+                "连续播放多首歌曲。当用户说‘连续播放’‘一直放’‘播放周杰伦的歌’‘来几首歌’时使用。\n"
+                "参数:\n"
+                "  `query`: 歌名、歌手或关键词，作为搜索依据（必需）。\n"
+                "  `artist_name`: 限定歌手，可选，默认为空字符串。\n"
+                "  `count`: 连续播放数量，可选，默认 8，范围 1-20。\n"
+                "返回:\n"
+                "  播放状态信息，不需要确认，立刻从第一首开始播放。",
+                PropertyList({Property("query", kPropertyTypeString),
+                              Property("artist_name", kPropertyTypeString, std::string("")),
+                              Property("count", kPropertyTypeInteger, 8)}),
+                [music](const PropertyList& properties) -> ReturnValue {
+                    auto query = properties["query"].value<std::string>();
+                    auto artist_name = properties["artist_name"].value<std::string>();
+                    int count = properties["count"].value<int>();
+                    if (count <= 0) count = 8;
+                    if (count > 20) count = 20;
+
+                    if (!music->FetchPlaylist(query, artist_name, count)) {
+                        return std::string("{\"success\": false, \"message\": \"获取歌单失败\"}");
+                    }
+                    return std::string("{\"success\": true, \"message\": \"连续播放已开始\"}");
+                });
+
+        AddTool("self.music.next_track",
+                "播放当前歌单的下一首。当用户说‘下一首’‘换一首’时使用。\n"
+                "返回:\n"
+                "  切换结果，不需要确认。",
+                PropertyList(), [music](const PropertyList& properties) -> ReturnValue {
+                    if (!music->PlayNextTrack()) {
+                        return std::string("{\"success\": false, \"message\": \"没有下一首或当前没有歌单\"}");
+                    }
+                    return std::string("{\"success\": true, \"message\": \"已切换到下一首\"}");
+                });
+
+        AddTool("self.music.prev_track",
+                "播放当前歌单的上一首。当用户说‘上一首’时使用。\n"
+                "返回:\n"
+                "  切换结果，不需要确认。",
+                PropertyList(), [music](const PropertyList& properties) -> ReturnValue {
+                    if (!music->PlayPrevTrack()) {
+                        return std::string("{\"success\": false, \"message\": \"没有上一首或当前没有歌单\"}");
+                    }
+                    return std::string("{\"success\": true, \"message\": \"已切换到上一首\"}");
+                });
+
+        AddTool("self.music.stop_music",
+                "停止音乐播放并取消连续播放歌单。当用户说‘停止播放’‘别放了’时使用。\n"
+                "返回:\n"
+                "  停止结果，不需要确认。",
+                PropertyList(), [music](const PropertyList& properties) -> ReturnValue {
+                    music->StopStreaming();
+                    return std::string("{\"success\": true, \"message\": \"音乐已停止\"}");
                 });
 
         AddTool("self.music.set_display_mode",

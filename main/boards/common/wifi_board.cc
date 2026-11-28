@@ -307,6 +307,21 @@ std::string WifiBoard::GetDeviceStatusJson() {
     }
     cJSON_AddItemToObject(root, "audio_speaker", audio_speaker);
 
+    // Music playback
+    auto music = board.GetMusic();
+    if (music != nullptr) {
+        auto status = music->GetPlaybackStatus();
+        auto music_json = cJSON_CreateObject();
+        cJSON_AddBoolToObject(music_json, "active", status.active);
+        cJSON_AddBoolToObject(music_json, "playing", status.playing);
+        cJSON_AddBoolToObject(music_json, "downloading", status.downloading);
+        cJSON_AddStringToObject(music_json, "song", status.song.c_str());
+        cJSON_AddStringToObject(music_json, "artist", status.artist.c_str());
+        cJSON_AddNumberToObject(music_json, "playlist_index", status.playlist_index);
+        cJSON_AddNumberToObject(music_json, "playlist_total", status.playlist_total);
+        cJSON_AddItemToObject(root, "music", music_json);
+    }
+
     // Screen
     auto screen = cJSON_CreateObject();
     if (auto backlight = board.GetBacklight()) {

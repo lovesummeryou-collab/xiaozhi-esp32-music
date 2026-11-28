@@ -123,9 +123,12 @@ static std::string url_encode(const std::string &str)
 }
 
 Esp32Music::Esp32Music() : last_downloaded_data_(), current_music_url_(), current_song_name_(),
-                           song_name_displayed_(false), current_lyric_url_(), lyrics_(),
+                           current_artist_name_(), status_mutex_(), song_name_displayed_(false),
+                           current_lyric_url_(), lyrics_(),
                            current_lyric_index_(-1), lyric_thread_(), is_lyric_running_(false),
                            display_mode_(DISPLAY_MODE_LYRICS), is_playing_(false), is_downloading_(false),
+                           idle_switch_done_(false), playlist_mutex_(), playlist_(), playlist_index_(0),
+                           playlist_active_(false), next_scheduled_(false),
                            play_thread_(), download_thread_(), audio_buffer_(), buffer_mutex_(),
                            buffer_cv_(), buffer_size_(0), mp3_decoder_(nullptr), mp3_frame_info_(),
                            mp3_decoder_initialized_(false)
@@ -328,14 +331,29 @@ Esp32Music::~Esp32Music()
 
 bool Esp32Music::Download(const std::string &song_name, const std::string &artist_name)
 {
+    return DownloadImpl(song_name, artist_name, true);
+}
+
+bool Esp32Music::DownloadImpl(const std::string &song_name, const std::string &artist_name, bool clear_playlist)
+{
+    // 单曲点播会清掉歌单；歌单内部切歌不会。
+    if (clear_playlist)
+    {
+        ClearPlaylist();
+    }
+
     ESP_LOGI(TAG, "小智开源音乐固件qq交流群:826072986");
     ESP_LOGI(TAG, "Starting to get music details for: %s", song_name.c_str());
 
     // 清空之前的下载数据
     last_downloaded_data_.clear();
 
-    // 保存歌名用于后续显示
-    current_song_name_ = song_name;
+    // 保存歌名/歌手用于显示和状态查询
+    {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        current_song_name_ = song_name;
+        current_artist_name_ = artist_name;
+    }
 
     // 第一步：请求stream_pcm接口获取音频信息（地址来自配网配置/NVS）
     std::string base_url = GetMusicBaseUrl();
@@ -411,6 +429,17 @@ bool Esp32Music::Download(const std::string &song_name, const std::string &artis
             if (cJSON_IsString(title))
             {
                 ESP_LOGI(TAG, "Title: %s", title->valuestring);
+            }
+            {
+                std::lock_guard<std::mutex> lock(status_mutex_);
+                if (cJSON_IsString(title) && title->valuestring)
+                {
+                    current_song_name_ = title->valuestring;
+                }
+                if (cJSON_IsString(artist) && artist->valuestring)
+                {
+                    current_artist_name_ = artist->valuestring;
+                }
             }
 
             // 检查audio_url是否有效
@@ -497,6 +526,246 @@ std::string Esp32Music::GetDownloadResult()
     return last_downloaded_data_;
 }
 
+MusicStatus Esp32Music::GetPlaybackStatus()
+{
+    MusicStatus status;
+    status.playing = is_playing_.load();
+    status.downloading = is_downloading_.load();
+
+    {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        status.song = current_song_name_;
+        status.artist = current_artist_name_;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(playlist_mutex_);
+        status.playlist_total = static_cast<int>(playlist_.size());
+        status.playlist_index = (playlist_active_ && status.playlist_total > 0)
+                                    ? static_cast<int>(playlist_index_) + 1
+                                    : 0;
+    }
+
+    // 歌单会话在唤醒暂停期间也保持 active，方便大模型回答“还在放歌吗”
+    status.active = status.playing || status.downloading || status.playlist_index > 0;
+    return status;
+}
+
+void Esp32Music::ClearPlaylist()
+{
+    std::lock_guard<std::mutex> lock(playlist_mutex_);
+    playlist_.clear();
+    playlist_index_ = 0;
+    playlist_active_ = false;
+    next_scheduled_ = false;
+}
+
+bool Esp32Music::FetchPlaylist(const std::string &query, const std::string &artist_name, int count)
+{
+    if (query.empty() && artist_name.empty())
+    {
+        ESP_LOGE(TAG, "Playlist query is empty");
+        return false;
+    }
+
+    count = std::max(1, std::min(count, 20));
+    std::string base_url = GetMusicBaseUrl();
+    if (base_url.empty())
+    {
+        ESP_LOGE(TAG, "Music base URL is empty");
+        return false;
+    }
+
+    std::string full_url = base_url + "/playlist?song=" + url_encode(query) +
+                           "&artist=" + url_encode(artist_name) +
+                           "&count=" + std::to_string(count);
+    ESP_LOGI(TAG, "Fetching playlist: %s", full_url.c_str());
+
+    auto network = Board::GetInstance().GetNetwork();
+    auto http = network->CreateHttp(0);
+    if (!http)
+    {
+        ESP_LOGE(TAG, "Failed to create HTTP client for playlist");
+        return false;
+    }
+    http->SetHeader("User-Agent", "ESP32-Music-Player/1.0");
+    http->SetHeader("Accept", "application/json");
+    add_auth_headers(http.get());
+
+    auto opened = http->Open("GET", full_url);
+    if (!opened)
+    {
+        ESP_LOGE(TAG, "Failed to connect to playlist API: %s", opened.error().ToString().c_str());
+        return false;
+    }
+    auto status_code = http->GetStatusCode();
+    if (!status_code || *status_code != 200)
+    {
+        ESP_LOGE(TAG, "Playlist API status: %d", status_code ? *status_code : -1);
+        http->Close();
+        return false;
+    }
+
+    auto body = http->ReadAll();
+    http->Close();
+
+    cJSON *root = cJSON_Parse(body.c_str());
+    if (!root)
+    {
+        ESP_LOGE(TAG, "Failed to parse playlist JSON");
+        return false;
+    }
+
+    cJSON *array = cJSON_GetObjectItem(root, "playlist");
+    std::vector<MusicTrack> tracks;
+    if (cJSON_IsArray(array))
+    {
+        int size = cJSON_GetArraySize(array);
+        for (int i = 0; i < size; ++i)
+        {
+            cJSON *item = cJSON_GetArrayItem(array, i);
+            cJSON *song = cJSON_GetObjectItem(item, "song");
+            cJSON *artist = cJSON_GetObjectItem(item, "artist");
+            if (cJSON_IsString(song) && song->valuestring && song->valuestring[0] != '\0')
+            {
+                tracks.push_back({song->valuestring,
+                                  cJSON_IsString(artist) && artist->valuestring ? artist->valuestring : ""});
+            }
+        }
+    }
+    cJSON_Delete(root);
+
+    if (tracks.empty())
+    {
+        ESP_LOGW(TAG, "Playlist is empty");
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(playlist_mutex_);
+        playlist_ = std::move(tracks);
+        playlist_index_ = 0;
+        playlist_active_ = true;
+        next_scheduled_ = false;
+    }
+    ESP_LOGI(TAG, "Playlist loaded: %d tracks", (int)playlist_.size());
+
+    return PlayPlaylistTrack(0);
+}
+
+bool Esp32Music::PlayPlaylistTrack(size_t index)
+{
+    MusicTrack track;
+    {
+        std::lock_guard<std::mutex> lock(playlist_mutex_);
+        if (!playlist_active_ || index >= playlist_.size())
+        {
+            return false;
+        }
+        playlist_index_ = index;
+        track = playlist_[index];
+    }
+
+    ESP_LOGI(TAG, "Playing playlist track %u/%u: %s - %s",
+             (unsigned)(index + 1), (unsigned)playlist_.size(),
+             track.song.c_str(), track.artist.c_str());
+    return DownloadImpl(track.song, track.artist, false);
+}
+
+bool Esp32Music::PlayNextTrack()
+{
+    next_scheduled_ = false;
+    size_t next_index = 0;
+    {
+        std::lock_guard<std::mutex> lock(playlist_mutex_);
+        if (!playlist_active_)
+        {
+            return false;
+        }
+        if (playlist_index_ + 1 >= playlist_.size())
+        {
+            ESP_LOGI(TAG, "Playlist finished");
+            playlist_active_ = false;
+            return false;
+        }
+        next_index = playlist_index_ + 1;
+    }
+    return PlayPlaylistTrack(next_index);
+}
+
+bool Esp32Music::PlayPrevTrack()
+{
+    size_t prev_index = 0;
+    {
+        std::lock_guard<std::mutex> lock(playlist_mutex_);
+        if (!playlist_active_ || playlist_.empty())
+        {
+            return false;
+        }
+        prev_index = playlist_index_ > 0 ? playlist_index_ - 1 : 0;
+    }
+    return PlayPlaylistTrack(prev_index);
+}
+
+// 停止并回收下载/播放线程（调用方必须持有 stream_mutex_）
+void Esp32Music::StopStreamingThreadsLocked()
+{
+    // 通知所有等待在条件变量上的线程退出
+    is_downloading_ = false;
+    is_playing_ = false;
+    {
+        std::lock_guard<std::mutex> lock(buffer_mutex_);
+        buffer_cv_.notify_all();
+    }
+
+    // 逐段回收线程：HTTP 读取与解码线程都可能在阻塞点等待，
+    // 这里总是等待其自然退出，绝不使用 detach（避免 use-after-free）。
+    if (download_thread_.joinable())
+    {
+        download_thread_.join();
+    }
+    if (play_thread_.joinable())
+    {
+        play_thread_.join();
+    }
+}
+
+// 等待设备回到 Idle 后再干活：TTS 播报期间让出 CPU/内存，避免 TTS 卡顿。
+// 下载线程与播放线程共用此方法；Listening 时主动切回 Idle，且只切一次。
+// 返回 false 表示超时或线程已被要求停止。
+bool Esp32Music::WaitForIdleState(const char* caller, std::atomic<bool>& running_flag)
+{
+    auto& app = Application::GetInstance();
+    int idle_wait_ms = 0;
+    const int idle_wait_timeout_ms = 20000;
+    while (running_flag && app.GetDeviceState() != kDeviceStateIdle)
+    {
+        if (idle_wait_ms >= idle_wait_timeout_ms)
+        {
+            ESP_LOGW(TAG, "%s: timeout waiting for idle state (%d ms)", caller, idle_wait_ms);
+            running_flag = false;
+            return false;
+        }
+
+        DeviceState state = app.GetDeviceState();
+        if (state == kDeviceStateListening && !idle_switch_done_.exchange(true))
+        {
+            // TTS 已播完、设备进入聆听态：关闭音频通道回到 Idle，只切一次避免抖动。
+            ESP_LOGI(TAG, "%s: TTS finished (state=listening), switching device back to idle", caller);
+            app.ToggleChatState();
+        }
+
+        if (idle_wait_ms % 1000 == 0)
+        {
+            ESP_LOGI(TAG, "%s: waiting for idle state, state=%d, %d ms", caller,
+                     (int)state, idle_wait_ms);
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+        idle_wait_ms += 100;
+    }
+    return running_flag.load();
+}
+
 // 开始流式播放
 bool Esp32Music::StartStreaming(const std::string &music_url)
 {
@@ -508,35 +777,21 @@ bool Esp32Music::StartStreaming(const std::string &music_url)
 
     ESP_LOGD(TAG, "Starting streaming for URL: %s", music_url.c_str());
 
-    // 停止之前的播放和下载
-    is_downloading_ = false;
-    is_playing_ = false;
+    // 与 StopStreaming 串行化，避免换歌时两条路径同时操作线程对象
+    std::lock_guard<std::mutex> lock(stream_mutex_);
 
-    // 等待之前的线程完全结束
-    if (download_thread_.joinable())
-    {
-        {
-            std::lock_guard<std::mutex> lock(buffer_mutex_);
-            buffer_cv_.notify_all(); // 通知线程退出
-        }
-        download_thread_.join();
-    }
-    if (play_thread_.joinable())
-    {
-        {
-            std::lock_guard<std::mutex> lock(buffer_mutex_);
-            buffer_cv_.notify_all(); // 通知线程退出
-        }
-        play_thread_.join();
-    }
+    // 停止并回收上一次的播放
+    StopStreamingThreadsLocked();
 
     // 清空缓冲区
     ClearAudioBuffer();
+    idle_switch_done_ = false;  // 新一轮播放，允许再次主动切 Idle
 
     // 配置线程栈大小以避免栈溢出
     esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
     cfg.stack_size = 8192; // 8KB栈大小
-    cfg.prio = 5;          // 中等优先级
+    // 降低优先级，避免 MP3 下载/解码抢占 TTS 与音频输出任务的 CPU（防止"好的马上播放"卡顿）
+    cfg.prio = 3;
     cfg.thread_name = "audio_stream";
     esp_pthread_set_cfg(&cfg);
 
@@ -553,11 +808,24 @@ bool Esp32Music::StartStreaming(const std::string &music_url)
     return true;
 }
 
-// 停止流式播放
+// 明确停止播放：停音频并清空歌单
 bool Esp32Music::StopStreaming()
 {
-    ESP_LOGI(TAG, "Stopping music streaming - current state: downloading=%d, playing=%d",
+    ClearPlaylist();
+    return PauseStreaming();
+}
+
+// 暂停音频但保留歌单：唤醒设备说话、TTS 插播时使用
+bool Esp32Music::PauseStreaming()
+{
+    ESP_LOGI(TAG, "Pausing music streaming - current state: downloading=%d, playing=%d",
              is_downloading_.load(), is_playing_.load());
+
+    // 取消已经排期但尚未执行的自动下一首，避免唤醒后被强行切歌
+    next_scheduled_ = false;
+
+    // 与 StartStreaming 串行化，避免在换歌时序中同时操作线程对象
+    std::lock_guard<std::mutex> lock(stream_mutex_);
 
     // 重置采样率到原始值
     ResetSampleRate();
@@ -569,9 +837,8 @@ bool Esp32Music::StopStreaming()
         return true;
     }
 
-    // 停止下载和播放标志
-    is_downloading_ = false;
-    is_playing_ = false;
+    // 停止并回收下载/播放线程
+    StopStreamingThreadsLocked();
 
     // 清空歌名显示
     auto &board = Board::GetInstance();
@@ -580,78 +847,16 @@ bool Esp32Music::StopStreaming()
     {
         display->SetMusicInfo(""); // 清空歌名显示
         ESP_LOGI(TAG, "Cleared song name display");
-    }
 
-    // 通知所有等待的线程
-    {
-        std::lock_guard<std::mutex> lock(buffer_mutex_);
-        buffer_cv_.notify_all();
-    }
-
-    // 等待线程结束（避免重复代码，让StopStreaming也能等待线程完全停止）
-    if (download_thread_.joinable())
-    {
-        download_thread_.join();
-        ESP_LOGI(TAG, "Download thread joined in StopStreaming");
-    }
-
-    // 等待播放线程结束，使用更安全的方式
-    if (play_thread_.joinable())
-    {
-        // 先设置停止标志
-        is_playing_ = false;
-
-        // 通知条件变量，确保线程能够退出
+        // 在线程完全结束后，只在频谱模式下停止FFT显示
+        if (display_mode_ == DISPLAY_MODE_SPECTRUM)
         {
-            std::lock_guard<std::mutex> lock(buffer_mutex_);
-            buffer_cv_.notify_all();
-        }
-
-        // 使用超时机制等待线程结束，避免死锁
-        bool thread_finished = false;
-        int wait_count = 0;
-        const int max_wait = 100; // 最多等待1秒
-
-        while (!thread_finished && wait_count < max_wait)
-        {
-            vTaskDelay(pdMS_TO_TICKS(10));
-            wait_count++;
-
-            // 检查线程是否仍然可join
-            if (!play_thread_.joinable())
-            {
-                thread_finished = true;
-                break;
-            }
-        }
-
-        if (play_thread_.joinable())
-        {
-            if (wait_count >= max_wait)
-            {
-                ESP_LOGW(TAG, "Play thread join timeout, detaching thread");
-                play_thread_.detach();
-            }
-            else
-            {
-                play_thread_.join();
-                ESP_LOGI(TAG, "Play thread joined in StopStreaming");
-            }
+            display->stopFft();
+            ESP_LOGI(TAG, "Stopped FFT display in StopStreaming (spectrum mode)");
         }
     }
 
-    // 在线程完全结束后，只在频谱模式下停止FFT显示
-    if (display && display_mode_ == DISPLAY_MODE_SPECTRUM)
-    {
-        display->stopFft();
-        ESP_LOGI(TAG, "Stopped FFT display in StopStreaming (spectrum mode)");
-    }
-    else if (display)
-    {
-        ESP_LOGI(TAG, "Not in spectrum mode, skipping FFT stop in StopStreaming");
-    }
-
-    ESP_LOGI(TAG, "Music streaming stop signal sent");
+    ESP_LOGI(TAG, "Music streaming stopped");
     return true;
 }
 
@@ -665,6 +870,14 @@ void Esp32Music::DownloadAudioStream(const std::string &music_url)
     {
         ESP_LOGE(TAG, "Invalid URL format: %s", music_url.c_str());
         is_downloading_ = false;
+        return;
+    }
+
+    // 等设备回到 Idle（TTS "好喔，继续播放"播完）再拉流：
+    // 避免下载抢占 TTS 解码的 CPU/内存，导致提示音断断续续。
+    if (!WaitForIdleState("download", is_downloading_))
+    {
+        ESP_LOGW(TAG, "Download thread stopped while waiting for idle");
         return;
     }
 
@@ -749,34 +962,52 @@ void Esp32Music::DownloadAudioStream(const std::string &music_url)
             ESP_LOGI(TAG, "Data chunk too small: %d bytes", bytes_read);
         }
 
-        // 尝试检测文件格式（检查文件头）
+        // 只接受固件能解码的 MP3；AAC/M4A/WAV/FLAC/OGG 直接停止，
+        // 否则无效帧会让 MP3 解码器反复失败，甚至破坏内存导致重启。
         if (total_downloaded == 0 && bytes_read >= 4)
         {
+            bool is_mp3 = false;
             if (memcmp(buffer, "ID3", 3) == 0)
             {
                 ESP_LOGI(TAG, "Detected MP3 file with ID3 tag");
+                is_mp3 = true;
             }
-            else if (buffer[0] == 0xFF && (buffer[1] & 0xE0) == 0xE0)
+            else if ((unsigned char)buffer[0] == 0xFF && ((unsigned char)buffer[1] & 0xE0) == 0xE0)
             {
                 ESP_LOGI(TAG, "Detected MP3 file header");
+                is_mp3 = true;
             }
             else if (memcmp(buffer, "RIFF", 4) == 0)
             {
-                ESP_LOGI(TAG, "Detected WAV file");
+                ESP_LOGW(TAG, "Detected WAV file (unsupported)");
             }
             else if (memcmp(buffer, "fLaC", 4) == 0)
             {
-                ESP_LOGI(TAG, "Detected FLAC file");
+                ESP_LOGW(TAG, "Detected FLAC file (unsupported)");
             }
             else if (memcmp(buffer, "OggS", 4) == 0)
             {
-                ESP_LOGI(TAG, "Detected OGG file");
+                ESP_LOGW(TAG, "Detected OGG file (unsupported)");
             }
             else
             {
-                ESP_LOGI(TAG, "Unknown audio format, first 4 bytes: %02X %02X %02X %02X",
+                ESP_LOGE(TAG, "Unknown audio format, first 4 bytes: %02X %02X %02X %02X",
                          (unsigned char)buffer[0], (unsigned char)buffer[1],
                          (unsigned char)buffer[2], (unsigned char)buffer[3]);
+            }
+
+            if (!is_mp3)
+            {
+                ESP_LOGE(TAG, "Unsupported audio format, stopping playback");
+                heap_caps_free(buffer);
+                http->Close();
+                is_downloading_ = false;
+                is_playing_ = false;
+                {
+                    std::lock_guard<std::mutex> lock(buffer_mutex_);
+                    buffer_cv_.notify_all();
+                }
+                return;
             }
         }
 
@@ -835,17 +1066,26 @@ void Esp32Music::PlayAudioStream()
 {
     ESP_LOGI(TAG, "Starting audio stream playback");
 
+    auto &app = Application::GetInstance();
+
     // 初始化时间跟踪变量
     current_play_time_ms_ = 0;
     last_frame_time_ms_ = 0;
     total_frames_decoded_ = 0;
 
     auto codec = Board::GetInstance().GetAudioCodec();
-    if (!codec || !codec->output_enabled())
+    if (!codec)
     {
-        ESP_LOGE(TAG, "Audio codec not available or not enabled");
+        ESP_LOGE(TAG, "Audio codec not available");
         is_playing_ = false;
         return;
+    }
+    // 换歌时 TTS 播完后省电定时器可能已关闭输出，这里主动重新启用，
+    // 不能因为瞬间 output_enabled=false 就退出（否则换歌后永久无声）。
+    if (!codec->output_enabled())
+    {
+        ESP_LOGI(TAG, "Re-enabling audio output for music playback");
+        codec->EnableOutput(true);
     }
 
     if (!mp3_decoder_initialized_)
@@ -895,43 +1135,35 @@ void Esp32Music::PlayAudioStream()
 
     while (is_playing_)
     {
-        // 检查设备状态，只有在空闲状态才播放音乐
-        auto &app = Application::GetInstance();
-        DeviceState current_state = app.GetDeviceState();
-
-        // 状态转换：说话中-》聆听中-》待机状态-》播放音乐
-        if (current_state == kDeviceStateListening || current_state == kDeviceStateSpeaking)
+        // 等待设备回到 Idle 后再送 PCM（AddAudioData 在非 Idle 会丢弃 PCM）。
+        // 与下载线程共用等待逻辑：TTS 播完前不解码不送音频，避免抢占 TTS。
+        if (!WaitForIdleState("playback", is_playing_))
         {
-            if (current_state == kDeviceStateSpeaking)
-            {
-                ESP_LOGI(TAG, "Device is in speaking state, switching to listening state for music playback");
-            }
-            if (current_state == kDeviceStateListening)
-            {
-                ESP_LOGI(TAG, "Device is in listening state, switching to idle state for music playback");
-            }
-            // 切换状态
-            app.ToggleChatState(); // 变成待机状态
-            vTaskDelay(pdMS_TO_TICKS(300));
-            continue;
+            break;
         }
-        else if (current_state != kDeviceStateIdle)
-        { // 不是待机状态，就一直卡在这里，不让播放音乐
-            ESP_LOGD(TAG, "Device state is %d, pausing music playback", current_state);
-            // 如果不是空闲状态，暂停播放
-            vTaskDelay(pdMS_TO_TICKS(50));
-            continue;
+
+        // 防止异常帧让解码器把长度改坏，进而写越界缓冲区
+        if (bytes_left < 0 || bytes_left > 8192)
+        {
+            ESP_LOGW(TAG, "Reset invalid decoder buffer length: %d", bytes_left);
+            bytes_left = 0;
+            read_ptr = mp3_input_buffer;
         }
 
         // 设备状态检查通过，显示当前播放的歌名
-        if (!song_name_displayed_ && !current_song_name_.empty())
+        std::string display_song_name;
+        {
+            std::lock_guard<std::mutex> lock(status_mutex_);
+            display_song_name = current_song_name_;
+        }
+        if (!song_name_displayed_ && !display_song_name.empty())
         {
             auto &board = Board::GetInstance();
             auto display = board.GetDisplay();
             if (display)
             {
                 // 格式化歌名显示为《歌名》播放中...
-                std::string formatted_song_name = "《" + current_song_name_ + "》播放中...";
+                std::string formatted_song_name = "《" + display_song_name + "》播放中...";
                 display->SetMusicInfo(formatted_song_name.c_str());
                 ESP_LOGI(TAG, "Displaying song name: %s", formatted_song_name.c_str());
                 song_name_displayed_ = true;
@@ -1202,6 +1434,33 @@ void Esp32Music::PlayAudioStream()
     else
     {
         ESP_LOGI(TAG, "Not in spectrum mode, skipping FFT stop");
+    }
+
+    // 歌单自动续播：不能在播放线程里直接切歌（StartStreaming 会 join 自己），
+    // 必须切回主任务执行。next_scheduled_ 防止重复排期。
+    bool has_next = false;
+    {
+        std::lock_guard<std::mutex> lock(playlist_mutex_);
+        if (playlist_active_ && playlist_index_ + 1 < playlist_.size())
+        {
+            has_next = true;
+        }
+        else if (playlist_active_)
+        {
+            ESP_LOGI(TAG, "Playlist finished");
+            playlist_active_ = false;
+        }
+    }
+    if (has_next && !next_scheduled_.exchange(true))
+    {
+        ESP_LOGI(TAG, "Scheduling next playlist track");
+        Application::GetInstance().Schedule([this]() {
+            // PauseStreaming() 会把 next_scheduled_ 置 false，用于取消唤醒后仍排队切歌
+            if (next_scheduled_.exchange(false) && !is_playing_ && !is_downloading_)
+            {
+                PlayNextTrack();
+            }
+        });
     }
 }
 

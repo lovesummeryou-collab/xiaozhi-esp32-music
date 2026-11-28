@@ -273,10 +273,15 @@ void NoAudioCodec::EnableOutput(bool enable) {
     if (enable == output_enabled_) {
         return;
     }
-    if (enable) {
-        ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
-    } else {
-        ESP_ERROR_CHECK(i2s_channel_disable(tx_handle_));
+    // 容错：采样率切换等路径可能与这里竞争 I2S 通道状态，
+    // 重复 enable/disable 返回 ESP_ERR_INVALID_STATE 属于"已是目标状态"，
+    // 不应 abort 整个设备。
+    esp_err_t ret = enable ? i2s_channel_enable(tx_handle_)
+                           : i2s_channel_disable(tx_handle_);
+    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "Failed to %s I2S TX channel: %s",
+                 enable ? "enable" : "disable", esp_err_to_name(ret));
+        return;
     }
     AudioCodec::EnableOutput(enable);
 }

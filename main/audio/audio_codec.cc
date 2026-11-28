@@ -98,7 +98,13 @@ bool AudioCodec::SetOutputSampleRate(int sample_rate) {
         return true;
     }
 
-    ESP_LOGI(TAG, "Changing output sample rate from %d to %d Hz", output_sample_rate_, sample_rate);
+    ESP_LOGI(TAG, "Changing output sample rate from %d to %d Hz (output_enabled=%d)",
+             output_sample_rate_, sample_rate, (int)output_enabled_);
+
+    // 记录切换前的通道状态：省电可能已关闭输出，切换采样率后必须恢复原状，
+    // 否则 output_enabled_ 标志与 I2S 通道实际状态不一致，后续 EnableOutput(true)
+    // 会对已 enable 的通道再次 enable，触发 ESP_ERR_INVALID_STATE 导致崩溃。
+    bool was_enabled = output_enabled_;
 
     auto disable_ret = i2s_channel_disable(tx_handle_);
     if (disable_ret != ESP_OK && disable_ret != ESP_ERR_INVALID_STATE) {
@@ -112,18 +118,25 @@ bool AudioCodec::SetOutputSampleRate(int sample_rate) {
     clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
 
     esp_err_t ret = i2s_channel_reconfig_std_clock(tx_handle_, &clk_cfg);
-    esp_err_t enable_ret = i2s_channel_enable(tx_handle_);
-    if (enable_ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to enable I2S TX channel: %s", esp_err_to_name(enable_ret));
-    }
-
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to change sample rate to %d Hz: %s", sample_rate,
                  esp_err_to_name(ret));
+    }
+
+    // 只恢复切换前的状态：原本关闭就保持关闭，原本开启才重新 enable。
+    if (was_enabled) {
+        esp_err_t enable_ret = i2s_channel_enable(tx_handle_);
+        if (enable_ret != ESP_OK && enable_ret != ESP_ERR_INVALID_STATE) {
+            ESP_LOGE(TAG, "Failed to enable I2S TX channel: %s", esp_err_to_name(enable_ret));
+        }
+    }
+
+    if (ret != ESP_OK) {
         return false;
     }
 
     output_sample_rate_ = sample_rate;
-    ESP_LOGI(TAG, "Successfully changed output sample rate to %d Hz", sample_rate);
+    ESP_LOGI(TAG, "Successfully changed output sample rate to %d Hz (output_enabled=%d)",
+             sample_rate, (int)output_enabled_);
     return true;
 }

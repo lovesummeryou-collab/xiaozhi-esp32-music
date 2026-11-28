@@ -1076,9 +1076,9 @@ void Application::HandleStateChangedEvent() {
     if (last_handled_state_ == kDeviceStateIdle && new_state != kDeviceStateIdle) {
         auto music = board.GetMusic();
         if (music) {
-            ESP_LOGI(TAG, "Stopping music streaming due to state change: %d -> %d",
+            ESP_LOGI(TAG, "Pausing music streaming due to state change: %d -> %d",
                      (int)last_handled_state_, (int)new_state);
-            music->StopStreaming();
+            music->PauseStreaming();
         }
     }
     last_handled_state_ = new_state;

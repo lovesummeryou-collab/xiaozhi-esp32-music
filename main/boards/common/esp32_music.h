@@ -37,6 +37,8 @@ private:
     std::string last_downloaded_data_;
     std::string current_music_url_;
     std::string current_song_name_;
+    std::string current_artist_name_;
+    mutable std::mutex status_mutex_;  // 保护当前歌名/歌手状态
     bool song_name_displayed_;
     
     // 歌词相关
@@ -50,6 +52,17 @@ private:
     std::atomic<DisplayMode> display_mode_;
     std::atomic<bool> is_playing_;
     std::atomic<bool> is_downloading_;
+    std::atomic<bool> idle_switch_done_;  // 等待 Idle 时是否已主动切过状态（两线程共享，只切一次）
+
+    // 连续播放歌单
+    std::mutex playlist_mutex_;
+    std::vector<MusicTrack> playlist_;
+    size_t playlist_index_;
+    bool playlist_active_;
+    std::atomic<bool> next_scheduled_;
+
+    // 串行化 StartStreaming / StopStreaming 对播放线程的创建与回收
+    std::mutex stream_mutex_;
     std::thread play_thread_;
     std::thread download_thread_;
     int64_t current_play_time_ms_;  // 当前播放时间(毫秒)
@@ -70,9 +83,13 @@ private:
     bool mp3_decoder_initialized_;
     
     // 私有方法
+    bool DownloadImpl(const std::string& song_name, const std::string& artist_name, bool clear_playlist);
+    bool PlayPlaylistTrack(size_t index);
     void DownloadAudioStream(const std::string& music_url);
     void PlayAudioStream();
     void ClearAudioBuffer();
+    void StopStreamingThreadsLocked();  // 在持有 stream_mutex_ 时停止并回收线程
+    bool WaitForIdleState(const char* caller, std::atomic<bool>& running_flag);  // 等设备回到 Idle（TTS 播完）后再干活
     bool InitializeMp3Decoder();
     void CleanupMp3Decoder();
     void ResetSampleRate();  // 重置采样率到原始值
@@ -94,12 +111,19 @@ public:
     ~Esp32Music();
 
     virtual bool Download(const std::string& song_name, const std::string& artist_name) override;
-  
+
+    virtual bool FetchPlaylist(const std::string& query, const std::string& artist_name, int count) override;
+    virtual bool PlayNextTrack() override;
+    virtual bool PlayPrevTrack() override;
+    virtual void ClearPlaylist() override;
+
     virtual std::string GetDownloadResult() override;
+    virtual MusicStatus GetPlaybackStatus() override;
     
     // 新增方法
     virtual bool StartStreaming(const std::string& music_url) override;
-    virtual bool StopStreaming() override;  // 停止流式播放
+    virtual bool StopStreaming() override;  // 明确停止播放，并清空歌单
+    virtual bool PauseStreaming() override; // 暂停音频但保留歌单
     virtual size_t GetBufferSize() const override { return buffer_size_; }
     virtual bool IsDownloading() const override { return is_downloading_; }
     virtual int16_t* GetAudioData() override { return final_pcm_data_fft; }
