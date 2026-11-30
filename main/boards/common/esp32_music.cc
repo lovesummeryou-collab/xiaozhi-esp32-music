@@ -128,6 +128,7 @@ Esp32Music::Esp32Music() : last_downloaded_data_(), current_music_url_(), curren
                            current_lyric_url_(), lyrics_(),
                            current_lyric_index_(-1), lyric_thread_(), is_lyric_running_(false),
                            display_mode_(DISPLAY_MODE_LYRICS), is_playing_(false), is_downloading_(false),
+                           download_aborted_(false), abort_retry_count_(0),
                            idle_switch_done_(false), playlist_mutex_(), playlist_(), playlist_index_(0),
                            playlist_active_(false), playlist_paused_(false), paused_(false),
                            play_mode_(PlayMode::Sequential), next_scheduled_(false),
@@ -806,6 +807,7 @@ bool Esp32Music::StartStreaming(const std::string &music_url)
 
     // 清空缓冲区
     ClearAudioBuffer();
+    download_aborted_ = false;  // 新一轮播放，清除上一首的网络异常标记
     idle_switch_done_ = false;  // 新一轮播放，允许再次主动切 Idle
 
     // 配置线程栈大小以避免栈溢出
@@ -896,6 +898,37 @@ bool Esp32Music::PauseStreaming()
     return true;
 }
 
+// 网络异常中断后重播当前曲目（不切下一首）。由播放线程结束处 Schedule 到主任务调用。
+void Esp32Music::RetryCurrentTrack()
+{
+    std::string song, artist;
+    bool has_playlist = false;
+    size_t index = 0;
+    {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        song = current_song_name_;
+        artist = current_artist_name_;
+    }
+    {
+        std::lock_guard<std::mutex> lock(playlist_mutex_);
+        has_playlist = playlist_active_ && playlist_index_ < playlist_.size();
+        index = playlist_index_;
+    }
+
+    ESP_LOGW(TAG, "Retrying current track after network error (%d/%d): %s - %s",
+             abort_retry_count_.load(), 3, song.c_str(), artist.c_str());
+
+    // 重新请求 /stream_pcm 并从头播放（服务端缓存已就绪时会直接复用）
+    if (has_playlist)
+    {
+        PlayPlaylistTrack(index);
+    }
+    else if (!song.empty())
+    {
+        Download(song, artist);
+    }
+}
+
 // 恢复当前暂停的曲目：歌单内重播当前索引，单曲则按保存的歌名/歌手重新点播。
 // 注意 PauseStreaming 已停线程并清空缓冲，因此是从头重播，不是断点续播。
 bool Esp32Music::ResumeStreaming()
@@ -957,41 +990,56 @@ void Esp32Music::DownloadAudioStream(const std::string &music_url)
     }
 
     auto network = Board::GetInstance().GetNetwork();
-    auto http = network->CreateHttp(0);
+    size_t total_downloaded = 0;
+    const int MAX_RECONNECT_RETRIES = 5; // 网络抖动时最多续传重试次数
 
-    // 设置基本请求头
-    http->SetHeader("User-Agent", "ESP32-Music-Player/1.0");
-    http->SetHeader("Accept", "*/*");
-    http->SetHeader("Range", "bytes=0-"); // 支持断点续传
+    // 建立（或重建）音频流连接。offset>0 时用 Range 从断点续传。
+    // 服务端 /audio 支持 Range/206，重连后接着已下载的数据继续，不会重复或从头播。
+    auto open_stream = [&](size_t offset) -> std::unique_ptr<Http> {
+        auto h = network->CreateHttp(0);
+        if (!h)
+        {
+            ESP_LOGE(TAG, "Failed to create HTTP client for audio stream");
+            return h;
+        }
+        h->SetHeader("User-Agent", "ESP32-Music-Player/1.0");
+        h->SetHeader("Accept", "*/*");
+        char range[64];
+        snprintf(range, sizeof(range), "bytes=%u-", (unsigned)offset);
+        h->SetHeader("Range", range); // 断点续传（首次 offset=0 也兼容）
+        add_auth_headers(h.get());
 
-    // 添加ESP32认证头
-    add_auth_headers(http.get());
+        auto opened = h->Open("GET", music_url);
+        if (!opened)
+        {
+            ESP_LOGE(TAG, "Failed to connect to music stream URL: %s", opened.error().ToString().c_str());
+            return std::unique_ptr<Http>();
+        }
+        auto code = h->GetStatusCode();
+        if (!code || (*code != 200 && *code != 206))
+        {
+            if (!code)
+            {
+                ESP_LOGE(TAG, "Failed to get stream status: %s", code.error().ToString().c_str());
+            }
+            else
+            {
+                ESP_LOGE(TAG, "HTTP GET failed with status code: %d", *code);
+            }
+            h->Close();
+            return std::unique_ptr<Http>();
+        }
+        return h;
+    };
 
-    auto opened = http->Open("GET", music_url);
-    if (!opened)
+    auto http = open_stream(0);
+    if (!http)
     {
-        ESP_LOGE(TAG, "Failed to connect to music stream URL: %s", opened.error().ToString().c_str());
         is_downloading_ = false;
+        download_aborted_ = true;
         return;
     }
-
-    auto status_code = http->GetStatusCode();
-    if (!status_code || (*status_code != 200 && *status_code != 206))
-    { // 206 for partial content
-        if (!status_code)
-        {
-            ESP_LOGE(TAG, "Failed to get stream status: %s", status_code.error().ToString().c_str());
-        }
-        else
-        {
-            ESP_LOGE(TAG, "HTTP GET failed with status code: %d", *status_code);
-        }
-        http->Close();
-        is_downloading_ = false;
-        return;
-    }
-
-    ESP_LOGI(TAG, "Started downloading audio stream, status: %d", *status_code);
+    ESP_LOGI(TAG, "Started downloading audio stream, status: %d", *http->GetStatusCode());
 
     // 分块读取音频数据（使用堆分配，避免任务栈溢出）
     const size_t chunk_size = 4096; // 4KB每块
@@ -1001,24 +1049,71 @@ void Esp32Music::DownloadAudioStream(const std::string &music_url)
         ESP_LOGE(TAG, "Failed to allocate HTTP read buffer");
         http->Close();
         is_downloading_ = false;
+        download_aborted_ = true;
         return;
     }
-    size_t total_downloaded = 0;
 
+    int reconnect_retries = 0;
     while (is_downloading_ && is_playing_)
     {
+        // 上一轮重连失败时 http 为空，本轮先重试建连
+        if (!http)
+        {
+            reconnect_retries++;
+            if (reconnect_retries > MAX_RECONNECT_RETRIES)
+            {
+                ESP_LOGE(TAG, "Audio stream reconnect exhausted, abort current track");
+                download_aborted_ = true;
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(300 * reconnect_retries));
+            http = open_stream(total_downloaded);
+            if (http)
+            {
+                ESP_LOGI(TAG, "Audio stream resumed from offset %u, status: %d",
+                         (unsigned)total_downloaded, *http->GetStatusCode());
+            }
+            continue;
+        }
+
         auto read_result = http->Read(buffer, chunk_size);
         if (!read_result)
         {
-            ESP_LOGE(TAG, "Failed to read audio data: %s", read_result.error().ToString().c_str());
-            break;
+            // 网络读失败：不要当成播放结束，重建连接按 Range 续传。
+            // 播放线程看到 is_downloading_ 仍为 true，会继续等数据而不是切下一首。
+            reconnect_retries++;
+            ESP_LOGW(TAG, "Failed to read audio data: %s, reconnect %d/%d from offset %u",
+                     read_result.error().ToString().c_str(), reconnect_retries,
+                     MAX_RECONNECT_RETRIES, (unsigned)total_downloaded);
+            http->Close();
+            if (reconnect_retries > MAX_RECONNECT_RETRIES)
+            {
+                ESP_LOGE(TAG, "Audio stream reconnect exhausted, abort current track");
+                download_aborted_ = true;
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(300 * reconnect_retries)); // 递增退避
+            auto reconnected = open_stream(total_downloaded);
+            if (!reconnected)
+            {
+                ESP_LOGW(TAG, "Reconnect failed, will retry");
+                // 保留 http 为空，下一轮 Read 会再次失败并继续重试
+                http = std::unique_ptr<Http>();
+                continue;
+            }
+            http = std::move(reconnected);
+            ESP_LOGI(TAG, "Audio stream resumed from offset %u, status: %d",
+                     (unsigned)total_downloaded, *http->GetStatusCode());
+            continue;
         }
         int bytes_read = *read_result;
         if (bytes_read == 0)
         {
-            ESP_LOGI(TAG, "Audio stream download completed, total: %d bytes", total_downloaded);
+            ESP_LOGI(TAG, "Audio stream download completed (EOF), total: %d bytes", total_downloaded);
             break;
         }
+        // 读成功则清零重试计数
+        reconnect_retries = 0;
 
         // 打印数据块信息
         // ESP_LOGI(TAG, "Downloaded chunk: %d bytes at offset %d", bytes_read, total_downloaded);
@@ -1123,7 +1218,10 @@ void Esp32Music::DownloadAudioStream(const std::string &music_url)
         }
     }
 
-    http->Close();
+    if (http)
+    {
+        http->Close();
+    }
     heap_caps_free(buffer);
     is_downloading_ = false;
 
@@ -1511,6 +1609,40 @@ void Esp32Music::PlayAudioStream()
         ESP_LOGI(TAG, "Not in spectrum mode, skipping FFT stop");
     }
 
+    // 网络异常中断（非正常 EOF）：不要当成播放完成去切下一首，
+    // 而是重播当前曲目，最多重试 3 次，避免无限循环。
+    if (download_aborted_.load())
+    {
+        int retries = abort_retry_count_.load();
+        if (retries < 3)
+        {
+            abort_retry_count_ = retries + 1;
+            ESP_LOGW(TAG, "Playback ended by network error, retry current track (%d/3)", retries + 1);
+            Application::GetInstance().Schedule([this]() {
+                if (!is_playing_ && !is_downloading_)
+                {
+                    RetryCurrentTrack();
+                }
+            });
+        }
+        else
+        {
+            ESP_LOGE(TAG, "Network retry exhausted, skip to next track");
+            abort_retry_count_ = 0;
+            // 重试耗尽，按正常结束处理，切下一首
+            ScheduleNextTrackAfterPlayback();
+        }
+        return;
+    }
+
+    // 正常 EOF：重置网络重试计数，按模式切下一首
+    abort_retry_count_ = 0;
+    ScheduleNextTrackAfterPlayback();
+}
+
+// 正常播放结束后，按歌单模式调度下一首（主任务执行）
+void Esp32Music::ScheduleNextTrackAfterPlayback()
+{
     // 歌单自动续播：不能在播放线程里直接切歌（StartStreaming 会 join 自己），
     // 必须切回主任务执行。next_scheduled_ 防止重复排期。
     bool has_next = false;

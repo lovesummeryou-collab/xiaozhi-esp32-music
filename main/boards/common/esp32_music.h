@@ -52,6 +52,8 @@ private:
     std::atomic<DisplayMode> display_mode_;
     std::atomic<bool> is_playing_;
     std::atomic<bool> is_downloading_;
+    std::atomic<bool> download_aborted_;  // 下载是否因网络错误异常中断（非正常 EOF）
+    std::atomic<int> abort_retry_count_;  // 同一曲目因网络异常已重试次数（防止无限重试）
     std::atomic<bool> idle_switch_done_;  // 等待 Idle 时是否已主动切过状态（两线程共享，只切一次）
 
     // 连续播放歌单
@@ -96,6 +98,8 @@ private:
     bool InitializeMp3Decoder();
     void CleanupMp3Decoder();
     void ResetSampleRate();  // 重置采样率到原始值
+    void RetryCurrentTrack(); // 下载网络异常中断时重播当前曲目（不切下一首）
+    void ScheduleNextTrackAfterPlayback(); // 正常播放结束后按模式切下一首
     
     // 歌词相关私有方法
     bool DownloadLyrics(const std::string& lyric_url);
