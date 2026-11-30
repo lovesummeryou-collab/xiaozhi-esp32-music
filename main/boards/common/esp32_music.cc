@@ -9,6 +9,7 @@
 #include <esp_log.h>
 #include <esp_heap_caps.h>
 #include <esp_pthread.h>
+#include <esp_system.h>
 #include <esp_timer.h>
 #include <nvs.h>
 #include <cJSON.h>
@@ -128,7 +129,8 @@ Esp32Music::Esp32Music() : last_downloaded_data_(), current_music_url_(), curren
                            current_lyric_index_(-1), lyric_thread_(), is_lyric_running_(false),
                            display_mode_(DISPLAY_MODE_LYRICS), is_playing_(false), is_downloading_(false),
                            idle_switch_done_(false), playlist_mutex_(), playlist_(), playlist_index_(0),
-                           playlist_active_(false), next_scheduled_(false),
+                           playlist_active_(false), playlist_paused_(false), paused_(false),
+                           play_mode_(PlayMode::Sequential), next_scheduled_(false),
                            play_thread_(), download_thread_(), audio_buffer_(), buffer_mutex_(),
                            buffer_cv_(), buffer_size_(0), mp3_decoder_(nullptr), mp3_frame_info_(),
                            mp3_decoder_initialized_(false)
@@ -336,6 +338,9 @@ bool Esp32Music::Download(const std::string &song_name, const std::string &artis
 
 bool Esp32Music::DownloadImpl(const std::string &song_name, const std::string &artist_name, bool clear_playlist)
 {
+    // 开始新的下载即退出暂停态（resume/切歌都会走到这里）
+    paused_ = false;
+
     // 单曲点播会清掉歌单；歌单内部切歌不会。
     if (clear_playlist)
     {
@@ -348,12 +353,7 @@ bool Esp32Music::DownloadImpl(const std::string &song_name, const std::string &a
     // 清空之前的下载数据
     last_downloaded_data_.clear();
 
-    // 保存歌名/歌手用于显示和状态查询
-    {
-        std::lock_guard<std::mutex> lock(status_mutex_);
-        current_song_name_ = song_name;
-        current_artist_name_ = artist_name;
-    }
+    // 歌名/歌手只在 /stream_pcm 成功返回后更新，失败曲目不能占住“当前播放”状态
 
     // 第一步：请求stream_pcm接口获取音频信息（地址来自配网配置/NVS）
     std::string base_url = GetMusicBaseUrl();
@@ -545,19 +545,37 @@ MusicStatus Esp32Music::GetPlaybackStatus()
                                     ? static_cast<int>(playlist_index_) + 1
                                     : 0;
     }
+    status.play_mode = play_mode_.load();
+
+    // 暂停标记独立于歌单：单曲被暂停时也能被大模型识别为"暂停中"
+    {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        status.paused = paused_ && !current_song_name_.empty();
+        status.resumable = paused_ && !current_song_name_.empty();
+    }
 
     // 歌单会话在唤醒暂停期间也保持 active，方便大模型回答“还在放歌吗”
-    status.active = status.playing || status.downloading || status.playlist_index > 0;
+    status.active = status.playing || status.downloading || status.playlist_index > 0 || status.paused;
     return status;
 }
 
 void Esp32Music::ClearPlaylist()
 {
-    std::lock_guard<std::mutex> lock(playlist_mutex_);
-    playlist_.clear();
-    playlist_index_ = 0;
-    playlist_active_ = false;
-    next_scheduled_ = false;
+    // 两段锁分开取，避免与 GetPlaybackStatus 的加锁顺序相反导致死锁
+    {
+        std::lock_guard<std::mutex> lock(playlist_mutex_);
+        playlist_.clear();
+        playlist_index_ = 0;
+        playlist_active_ = false;
+        playlist_paused_ = false;
+        next_scheduled_ = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        current_song_name_.clear();
+        current_artist_name_.clear();
+        paused_ = false;
+    }
 }
 
 bool Esp32Music::FetchPlaylist(const std::string &query, const std::string &artist_name, int count)
@@ -646,6 +664,7 @@ bool Esp32Music::FetchPlaylist(const std::string &query, const std::string &arti
         playlist_ = std::move(tracks);
         playlist_index_ = 0;
         playlist_active_ = true;
+        playlist_paused_ = false;
         next_scheduled_ = false;
     }
     ESP_LOGI(TAG, "Playlist loaded: %d tracks", (int)playlist_.size());
@@ -663,6 +682,7 @@ bool Esp32Music::PlayPlaylistTrack(size_t index)
             return false;
         }
         playlist_index_ = index;
+        playlist_paused_ = false;
         track = playlist_[index];
     }
 
@@ -686,6 +706,7 @@ bool Esp32Music::PlayNextTrack()
         {
             ESP_LOGI(TAG, "Playlist finished");
             playlist_active_ = false;
+            playlist_paused_ = false;
             return false;
         }
         next_index = playlist_index_ + 1;
@@ -821,8 +842,23 @@ bool Esp32Music::PauseStreaming()
     ESP_LOGI(TAG, "Pausing music streaming - current state: downloading=%d, playing=%d",
              is_downloading_.load(), is_playing_.load());
 
+    bool was_streaming = is_playing_.load() || is_downloading_.load();
+
     // 取消已经排期但尚未执行的自动下一首，避免唤醒后被强行切歌
     next_scheduled_ = false;
+    {
+        std::lock_guard<std::mutex> lock(playlist_mutex_);
+        if (playlist_active_)
+        {
+            playlist_paused_ = true;
+        }
+    }
+    // 只有确实中断了正在播放/下载的曲目才标记可恢复；单曲场景同样适用
+    if (was_streaming)
+    {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        paused_ = !current_song_name_.empty();
+    }
 
     // 与 StartStreaming 串行化，避免在换歌时序中同时操作线程对象
     std::lock_guard<std::mutex> lock(stream_mutex_);
@@ -858,6 +894,45 @@ bool Esp32Music::PauseStreaming()
 
     ESP_LOGI(TAG, "Music streaming stopped");
     return true;
+}
+
+// 恢复当前暂停的曲目：歌单内重播当前索引，单曲则按保存的歌名/歌手重新点播。
+// 注意 PauseStreaming 已停线程并清空缓冲，因此是从头重播，不是断点续播。
+bool Esp32Music::ResumeStreaming()
+{
+    std::string song, artist;
+    bool has_playlist = false;
+    size_t index = 0;
+    size_t playlist_size = 0;
+    {
+        std::lock_guard<std::mutex> status_lock(status_mutex_);
+        song = current_song_name_;
+        artist = current_artist_name_;
+    }
+    {
+        std::lock_guard<std::mutex> lock(playlist_mutex_);
+        has_playlist = playlist_active_ && playlist_index_ < playlist_.size();
+        index = playlist_index_;
+        playlist_size = playlist_.size();
+    }
+
+    if (!has_playlist && song.empty())
+    {
+        ESP_LOGW(TAG, "Nothing to resume");
+        return false;
+    }
+
+    // ResumeStreaming 由 MCP 工具回调触发，需切回主任务执行（与 PlayNextTrack 一致）
+    if (has_playlist)
+    {
+        ESP_LOGI(TAG, "Resuming playlist track %u/%u: %s - %s",
+                 (unsigned)(index + 1), (unsigned)playlist_size,
+                 song.c_str(), artist.c_str());
+        return PlayPlaylistTrack(index);
+    }
+
+    ESP_LOGI(TAG, "Resuming single track: %s - %s", song.c_str(), artist.c_str());
+    return Download(song, artist);
 }
 
 // 流式下载音频数据
@@ -1439,26 +1514,53 @@ void Esp32Music::PlayAudioStream()
     // 歌单自动续播：不能在播放线程里直接切歌（StartStreaming 会 join 自己），
     // 必须切回主任务执行。next_scheduled_ 防止重复排期。
     bool has_next = false;
+    size_t next_index = 0;
     {
         std::lock_guard<std::mutex> lock(playlist_mutex_);
-        if (playlist_active_ && playlist_index_ + 1 < playlist_.size())
+        if (playlist_active_ && !playlist_paused_ && !playlist_.empty())
         {
-            has_next = true;
-        }
-        else if (playlist_active_)
-        {
-            ESP_LOGI(TAG, "Playlist finished");
-            playlist_active_ = false;
+            switch (play_mode_.load())
+            {
+            case PlayMode::LoopOne:
+                next_index = playlist_index_;
+                has_next = true;
+                break;
+            case PlayMode::Shuffle:
+                next_index = esp_random() % playlist_.size();
+                if (playlist_.size() > 1 && next_index == playlist_index_)
+                {
+                    next_index = (next_index + 1) % playlist_.size();
+                }
+                has_next = true;
+                break;
+            case PlayMode::LoopAll:
+                next_index = (playlist_index_ + 1) % playlist_.size();
+                has_next = true;
+                break;
+            case PlayMode::Sequential:
+            default:
+                if (playlist_index_ + 1 < playlist_.size())
+                {
+                    next_index = playlist_index_ + 1;
+                    has_next = true;
+                }
+                else
+                {
+                    ESP_LOGI(TAG, "Playlist finished");
+                    playlist_active_ = false;
+                }
+                break;
+            }
         }
     }
     if (has_next && !next_scheduled_.exchange(true))
     {
-        ESP_LOGI(TAG, "Scheduling next playlist track");
-        Application::GetInstance().Schedule([this]() {
+        ESP_LOGI(TAG, "Scheduling next playlist track (mode=%d)", (int)play_mode_.load());
+        Application::GetInstance().Schedule([this, next_index]() {
             // PauseStreaming() 会把 next_scheduled_ 置 false，用于取消唤醒后仍排队切歌
             if (next_scheduled_.exchange(false) && !is_playing_ && !is_downloading_)
             {
-                PlayNextTrack();
+                PlayPlaylistTrack(next_index);
             }
         });
     }

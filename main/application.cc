@@ -22,6 +22,11 @@
 
 #define TAG "Application"
 
+// 完全关闭官方 OTA：不请求版本检查、不自动刷写固件，避免覆盖本地定制固件（如音乐版）。
+// 设为 0 可恢复官方 OTA 检查与升级。
+// 注意：MQTT/WebSocket 连接参数已从 NVS 读取，关闭 OTA 检查不影响已有联网配置。
+#define XIAOZHI_DISABLE_AUTO_OTA 1
+
 Application::Application() : notify_player_(audio_service_) {
     event_group_ = xEventGroupCreate();
 
@@ -491,6 +496,13 @@ void Application::CheckAssetsVersion() {
 }
 
 void Application::CheckNewVersion() {
+#if XIAOZHI_DISABLE_AUTO_OTA
+    // 完全跳过官方 OTA 检查：不发网络请求、不弹错误、不重试、不刷固件。
+    // MQTT/WebSocket 参数在 InitializeProtocol() 时从 NVS 读取，不受影响。
+    ESP_LOGI(TAG, "Official OTA check is disabled, skip version check");
+    return;
+#endif
+
     const int MAX_RETRY = 10;
     int retry_count = 0;
     int retry_delay = 10;  // Initial retry delay in seconds
@@ -541,12 +553,18 @@ void Application::CheckNewVersion() {
         retry_count = 0;
         retry_delay = 10;  // Reset retry delay
 
+#if !XIAOZHI_DISABLE_AUTO_OTA
         if (ota_->HasNewVersion()) {
             if (UpgradeFirmware(ota_->GetFirmwareUrl(), ota_->GetFirmwareVersion())) {
                 return;  // This line will never be reached after reboot
             }
             // If upgrade failed, continue to normal operation
         }
+#else
+        if (ota_->HasNewVersion()) {
+            ESP_LOGW(TAG, "New firmware available but auto OTA is disabled, skip upgrade");
+        }
+#endif
 
         // No new version, mark the current version as valid
         ota_->MarkCurrentVersionValid();

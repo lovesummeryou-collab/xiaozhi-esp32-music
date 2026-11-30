@@ -45,7 +45,8 @@ void McpServer::AddCommonTools() {
 
     AddTool("self.get_device_status",
             "Provides the real-time information of the device, including the current status of the "
-            "audio speaker, screen, battery, network, music playback (song/artist/playlist), and why the device last restarted.\n"
+            "audio speaker, screen, battery, network, music playback (song/artist/playlist/play mode/paused), "
+            "and why the device last restarted.\n"
             "Use this tool for: \n"
             "1. Answering questions about current condition (e.g. what is the current volume of "
             "the audio speaker?)\n"
@@ -179,7 +180,9 @@ void McpServer::AddCommonTools() {
                 });
 
         AddTool("self.music.next_track",
-                "播放当前歌单的下一首。当用户说‘下一首’‘换一首’时使用。\n"
+                "播放当前歌单的下一首。仅当用户明确说‘下一首’‘换一首’时使用。\n"
+                "注意：用户说‘继续播放’‘接着放’‘别停’时，表示要恢复刚才暂停的歌曲，"
+                "不要调用本工具，应调用 self.music.resume。\n"
                 "返回:\n"
                 "  切换结果，不需要确认。",
                 PropertyList(), [music](const PropertyList& properties) -> ReturnValue {
@@ -200,8 +203,61 @@ void McpServer::AddCommonTools() {
                     return std::string("{\"success\": true, \"message\": \"已切换到上一首\"}");
                 });
 
+        AddTool("self.music.pause",
+                "暂停当前音乐播放，但保留当前曲目和歌单。当用户说‘暂停’‘先别放’‘暂停播放’时使用。\n"
+                "暂停后用户说‘继续播放’‘接着放’时，调用 self.music.resume 恢复，不要调 next_track。\n"
+                "返回:\n"
+                "  暂停结果，不需要确认。",
+                PropertyList(), [music](const PropertyList& properties) -> ReturnValue {
+                    if (!music->PauseStreaming()) {
+                        return std::string("{\"success\": false, \"message\": \"暂停失败\"}");
+                    }
+                    return std::string("{\"success\": true, \"message\": \"已暂停\"}");
+                });
+
+        AddTool("self.music.resume",
+                "继续播放被暂停的歌曲。当用户说‘继续播放’‘接着放’‘别停’‘播放刚才那首’时使用。\n"
+                "会重播当前暂停的这一首（从开头开始），不会切到下一首；歌单会继续保留。\n"
+                "与 next_track 的区别：next_track 是换到下一首，resume 是恢复当前这首。\n"
+                "返回:\n"
+                "  恢复结果，不需要确认。",
+                PropertyList(), [music](const PropertyList& properties) -> ReturnValue {
+                    if (!music->ResumeStreaming()) {
+                        return std::string("{\"success\": false, \"message\": \"没有可继续播放的歌曲，请先说要播放的歌名\"}");
+                    }
+                    return std::string("{\"success\": true, \"message\": \"已继续播放当前歌曲\"}");
+                });
+
+        AddTool("self.music.set_play_mode",
+                "设置歌单的播放模式。当用户说‘单曲循环’‘列表循环’‘循环播放’‘随机播放’‘顺序播放’时使用。\n"
+                "参数:\n"
+                "  `mode`: 播放模式，可选 'sequential'（顺序播放，播完停止）、'loop_all'（列表循环）、"
+                "'loop_one'（单曲循环）、'shuffle'（随机播放）。\n"
+                "返回:\n"
+                "  设置结果。",
+                PropertyList({Property("mode", kPropertyTypeString)}),
+                [music](const PropertyList& properties) -> ReturnValue {
+                    auto value = properties["mode"].value<std::string>();
+                    std::transform(value.begin(), value.end(), value.begin(), ::tolower);
+                    PlayMode mode;
+                    if (value == "loop_one" || value == "单曲循环") {
+                        mode = PlayMode::LoopOne;
+                    } else if (value == "loop_all" || value == "列表循环" || value == "循环播放") {
+                        mode = PlayMode::LoopAll;
+                    } else if (value == "shuffle" || value == "随机播放") {
+                        mode = PlayMode::Shuffle;
+                    } else if (value == "sequential" || value == "顺序播放") {
+                        mode = PlayMode::Sequential;
+                    } else {
+                        return std::string("{\"success\": false, \"message\": \"无效的播放模式\"}");
+                    }
+                    music->SetPlayMode(mode);
+                    return std::string("{\"success\": true, \"message\": \"播放模式已设置\"}");
+                });
+
         AddTool("self.music.stop_music",
                 "停止音乐播放并取消连续播放歌单。当用户说‘停止播放’‘别放了’时使用。\n"
+                "注意：用户说‘暂停’‘先别放’时不要调用本工具，应调用 self.music.pause 保留歌单。\n"
                 "返回:\n"
                 "  停止结果，不需要确认。",
                 PropertyList(), [music](const PropertyList& properties) -> ReturnValue {

@@ -59,6 +59,9 @@ private:
     std::vector<MusicTrack> playlist_;
     size_t playlist_index_;
     bool playlist_active_;
+    bool playlist_paused_;     // 歌单会话被唤醒暂停，不自动切下一首
+    std::atomic<bool> paused_; // 当前曲目被暂停（含单曲），resume 可恢复
+    std::atomic<PlayMode> play_mode_; // 歌单播放模式
     std::atomic<bool> next_scheduled_;
 
     // 串行化 StartStreaming / StopStreaming 对播放线程的创建与回收
@@ -124,6 +127,9 @@ public:
     virtual bool StartStreaming(const std::string& music_url) override;
     virtual bool StopStreaming() override;  // 明确停止播放，并清空歌单
     virtual bool PauseStreaming() override; // 暂停音频但保留歌单
+    virtual bool ResumeStreaming() override; // 恢复当前暂停的曲目（不切歌）
+    virtual void SetPlayMode(PlayMode mode) override { play_mode_.store(mode); }
+    virtual PlayMode GetPlayMode() const override { return play_mode_.load(); }
     virtual size_t GetBufferSize() const override { return buffer_size_; }
     virtual bool IsDownloading() const override { return is_downloading_; }
     virtual int16_t* GetAudioData() override { return final_pcm_data_fft; }
